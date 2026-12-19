@@ -30,13 +30,20 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ftw.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <linux/audit.h>
 #include <linux/capability.h>
 #include <linux/cn_proc.h>
 #include <linux/connector.h>
+#include <linux/filter.h>
 #include <linux/fs.h>
 #include <linux/landlock.h>
+#include <linux/seccomp.h>
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#endif
 #ifndef LANDLOCK_ACCESS_FS_REFER
 #define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
 #endif
@@ -71,6 +78,7 @@ struct hshield_ll_net_port_attr {
 #include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,7 +106,7 @@ struct hshield_ll_net_port_attr {
 #include <time.h>
 #include <unistd.h>
 
-#define HSHIELD_VERSION        "0.2.1"
+#define HSHIELD_VERSION        "0.3.0"
 #define HSHIELD_RULE_MAGIC     0x48534844U /* "HSHD" */
 #define HSHIELD_RULE_VERSION   1U
 #define HSHIELD_MAX_RULES      512
@@ -2874,48 +2882,209 @@ static void landlock_allow_path(int rfd, const char *path, uint64_t access_mask)
     close(pfd);
 }
 
-static bool is_sensitive_home_entry(const char *name) {
-    static const char *blocked[] = {
-        ".ssh", ".gnupg", ".claude", ".claude.json", ".codex", ".gemini",
-        ".opencodex", ".netrc", ".aws", ".kube", ".pki", ".docker",
-        ".bash_history", ".zsh_history", ".python_history", NULL
-    };
-    for (int i = 0; blocked[i]; i++) {
-        if (strcmp(name, blocked[i]) == 0) return true;
-    }
-    return false;
-}
-
-static bool is_sensitive_config_entry(const char *name) {
-    static const char *blocked[] = {
-        "hephaestus", "google-chrome", "chromium", "Codex", "gh", "hub", "systemd", NULL
-    };
-    for (int i = 0; blocked[i]; i++) {
-        if (strcmp(name, blocked[i]) == 0) return true;
-    }
-    return false;
-}
-
+/* -------------------------------------------------------------------------
+ * Sandbox policy v2 (red-team hardened):
+ *   - Strict $HOME allowlist: nothing under $HOME is visible except read-only
+ *     developer toolchains, the working directory (when it is a project
+ *     subdirectory and not $HOME, an ancestor, or a direct child of $HOME),
+ *     and explicit --allow-read / --allow-write targets.
+ *   - Private per-invocation TMPDIR (0700 under /tmp, removed on child exit);
+ *     shared /tmp and /dev/shm are not exposed by default. Minimal /dev nodes.
+ *   - seccomp-bpf: denies socket(AF_UNIX) unless --allow-unix (blocking D-Bus
+ *     -> systemd-run, docker.sock, gpg-agent, keyring escapes while keeping
+ *     socketpair() working), denies AF_INET/AF_INET6 (TCP & UDP) unless --net
+ *     or explicit TCP port rules, denies io_uring and kernel keyring syscalls,
+ *     enforces architecture and x32 ABI checks, and blocks exotic socket
+ *     families (AF_PACKET, AF_VSOCK, AF_ALG, ...).
+ *   - Landlock LSM (ABI v1–v6): filesystem allowlist, TCP bind/connect port
+ *     filtering (ABI v4+), signal and abstract UNIX socket scoping (ABI v6+).
+ *   - Inherited file descriptors >= 3 closed via close_range() (--keep-fds).
+ *   - Secret-looking and agent-socket environment variables scrubbed (--keep-env).
+ * ------------------------------------------------------------------------- */
 #define HSHIELD_MAX_PORTS       64
-#define HSHIELD_MAX_ALLOW_WRITE 16
+#define HSHIELD_MAX_ALLOW_PATHS 32
 
-static bool is_sensitive_allow_write_path(const char *wp, const char *canon_home) {
-    if (!wp || !wp[0]) return true;
-    if (canon_home && canon_home[0] && strcmp(wp, canon_home) == 0) return true;
-    static const char *const blocked_subs[] = {
-        "/.ssh", "/.gnupg", "/.aws", "/.kube", "/.docker", "/.pki", "/.netrc",
-        "/.claude", "/.codex", "/.gemini", "/.opencodex",
-        "/.config/gh", "/.config/hub", "/.config/google-chrome", "/.config/chromium",
-        "/.config/hephaestus", "/.mozilla", "/hephaestus/vault", NULL
+static bool sbx_is_sensitive_path(const char *p) {
+    if (!p || !p[0]) return true;
+    static const char *const bad_sub[] = {
+        "/.ssh", "/.gnupg", "/.local/share/keyrings",
+        "/.local/state/hshield", "/.local/state/hephaestus",
+        "/.config/hshield", "/.config/hephaestus",
+        "/google-chrome", "/chromium", "/.mozilla",
+        "/.gemini", "/.claude", "/.codex", "/.opencodex", "/.config/Claude",
+        "/.config/gh", "/.config/hub", "/.aws", "/.kube", "/.docker",
+        "/.pki", "/.netrc", "/.password-store", "/kwalletd", NULL
     };
-    for (int i = 0; blocked_subs[i]; i++) {
-        const char *hit = strstr(wp, blocked_subs[i]);
+    for (int i = 0; bad_sub[i]; i++) {
+        const char *hit = strstr(p, bad_sub[i]);
         if (hit) {
-            size_t blen = strlen(blocked_subs[i]);
+            size_t blen = strlen(bad_sub[i]);
             if (hit[blen] == '\0' || hit[blen] == '/') return true;
         }
     }
+    static const char *const bad_root[] = {
+        "/run", "/etc", "/usr", "/proc", "/sys", "/boot", "/dev/shm", NULL
+    };
+    for (int i = 0; bad_root[i]; i++) {
+        size_t n = strlen(bad_root[i]);
+        if (strncmp(p, bad_root[i], n) == 0 && (p[n] == '\0' || p[n] == '/')) return true;
+    }
     return false;
+}
+
+/* True if p is "/", $HOME, or an ancestor of $HOME. */
+static bool sbx_is_home_or_ancestor(const char *p, const char *home) {
+    if (!p || !p[0]) return true;
+    if (strcmp(p, "/") == 0) return true;
+    if (!home || !home[0]) return false;
+    size_t n = strlen(p);
+    return strncmp(home, p, n) == 0 && (home[n] == '\0' || home[n] == '/');
+}
+
+/* True if p is a direct child of $HOME (e.g. ~/projects, ~/Documents, ~/.config). */
+static bool sbx_is_home_child(const char *p, const char *home) {
+    if (!p || !home || !home[0]) return false;
+    size_t n = strlen(home);
+    if (strncmp(p, home, n) != 0 || p[n] != '/') return false;
+    return strchr(p + n + 1, '/') == NULL;
+}
+
+static void sbx_scrub_env(void) {
+    static const char *const exact[] = {
+        "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS",
+        "SSH_AUTH_SOCK", "SSH_AGENT_PID", "GPG_AGENT_INFO",
+        "XAUTHORITY", "KRB5CCNAME", "DOCKER_HOST", NULL
+    };
+    static const char *const sub[] = {
+        "TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY",
+        "ACCESS_KEY", "PRIVATE_KEY", "CREDENTIAL", "COOKIE", NULL
+    };
+    char *names[512];
+    int nn = 0;
+    for (char **e = environ; e && *e && nn < 512; e++) {
+        const char *eq = strchr(*e, '=');
+        if (!eq) continue;
+        size_t len = (size_t)(eq - *e);
+        char name[256];
+        if (len == 0 || len >= sizeof(name)) continue;
+        memcpy(name, *e, len);
+        name[len] = '\0';
+        bool drop = false;
+        for (int i = 0; exact[i] && !drop; i++) {
+            drop = strcmp(name, exact[i]) == 0;
+        }
+        char upper[256];
+        for (size_t i = 0; i <= len; i++) {
+            upper[i] = (char)toupper((unsigned char)name[i]);
+        }
+        for (int i = 0; sub[i] && !drop; i++) {
+            drop = strstr(upper, sub[i]) != NULL;
+        }
+        if (drop) names[nn++] = strdup(name);
+    }
+    for (int i = 0; i < nn; i++) {
+        if (names[i]) {
+            unsetenv(names[i]);
+            free(names[i]);
+        }
+    }
+}
+
+static int sbx_install_seccomp(bool allow_inet, bool allow_unix) {
+#if defined(__x86_64__)
+    const uint32_t arch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+    const uint32_t arch = AUDIT_ARCH_AARCH64;
+#else
+    (void)allow_inet;
+    (void)allow_unix;
+    errno = ENOSYS;
+    return -1;
+#endif
+    const uint32_t RET_ALLOW  = SECCOMP_RET_ALLOW;
+    const uint32_t RET_EPERM  = SECCOMP_RET_ERRNO | (EPERM  & SECCOMP_RET_DATA);
+    const uint32_t RET_EACCES = SECCOMP_RET_ERRNO | (EACCES & SECCOMP_RET_DATA);
+    struct sock_filter f[64];
+    unsigned n = 0;
+#define SBX_EMIT(x) do { f[n++] = (struct sock_filter)x; } while (0)
+    SBX_EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, arch)));
+    SBX_EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, arch, 1, 0));
+    SBX_EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+    SBX_EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr)));
+#if defined(__x86_64__)
+    /* Reject x32 ABI syscalls which would bypass native syscall number checks. */
+    SBX_EMIT(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u, 0, 1));
+    SBX_EMIT(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+#endif
+    const long denied_nr[] = {
+#ifdef __NR_io_uring_setup
+        __NR_io_uring_setup,
+#endif
+#ifdef __NR_io_uring_enter
+        __NR_io_uring_enter,
+#endif
+#ifdef __NR_io_uring_register
+        __NR_io_uring_register,
+#endif
+#ifdef __NR_keyctl
+        __NR_keyctl,
+#endif
+#ifdef __NR_add_key
+        __NR_add_key,
+#endif
+#ifdef __NR_request_key
+        __NR_request_key,
+#endif
+        -1
+    };
+    for (size_t i = 0; i < sizeof(denied_nr) / sizeof(denied_nr[0]); i++) {
+        if (denied_nr[i] < 0) continue;
+        SBX_EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)denied_nr[i], 0, 1));
+        SBX_EMIT(BPF_STMT(BPF_RET | BPF_K, RET_EPERM));
+    }
+    /* Filter socket(domain, ...); socketpair() stays allowed (unnamed local IPC). */
+    SBX_EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)__NR_socket, 1, 0));
+    SBX_EMIT(BPF_STMT(BPF_RET | BPF_K, RET_ALLOW));
+    SBX_EMIT(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, args[0])));
+    const struct { uint32_t fam; uint32_t ret; } fam[] = {
+        { AF_NETLINK, RET_ALLOW },
+        { AF_UNIX,    allow_unix ? RET_ALLOW : RET_EACCES },
+        { AF_INET,    allow_inet ? RET_ALLOW : RET_EACCES },
+        { AF_INET6,   allow_inet ? RET_ALLOW : RET_EACCES },
+    };
+    for (size_t i = 0; i < sizeof(fam) / sizeof(fam[0]); i++) {
+        SBX_EMIT(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, fam[i].fam, 0, 1));
+        SBX_EMIT(BPF_STMT(BPF_RET | BPF_K, fam[i].ret));
+    }
+    SBX_EMIT(BPF_STMT(BPF_RET | BPF_K, RET_EACCES)); /* AF_PACKET, AF_VSOCK, AF_ALG, ... */
+#undef SBX_EMIT
+    struct sock_fprog prog = { .len = (unsigned short)n, .filter = f };
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
+}
+
+static int sbx_chmod_cb(const char *p, const struct stat *st, int type, struct FTW *ftw) {
+    (void)st;
+    (void)ftw;
+    if (type == FTW_D || type == FTW_DNR) (void)chmod(p, 0700);
+    return 0;
+}
+
+static int sbx_rm_cb(const char *p, const struct stat *st, int type, struct FTW *ftw) {
+    (void)st;
+    (void)type;
+    (void)ftw;
+    (void)remove(p);
+    return 0;
+}
+
+static void sbx_rmtree(const char *dir) {
+    (void)nftw(dir, sbx_chmod_cb, 32, FTW_PHYS);
+    (void)nftw(dir, sbx_rm_cb, 32, FTW_DEPTH | FTW_PHYS);
+}
+
+static volatile pid_t sbx_child_pid = 0;
+static void sbx_forward_signal(int sig) {
+    if (sbx_child_pid > 0) (void)kill(sbx_child_pid, sig);
 }
 
 static void add_unique_port(uint16_t *out, int *count, int max_ports, uint16_t port) {
@@ -2962,60 +3131,129 @@ static int landlock_allow_tcp_port(int rfd, uint16_t port, uint64_t access) {
 static void print_sandbox_usage(void) {
     fprintf(stderr,
             "Usage:\n"
-            "  hshield sandbox [--allow-write <dir>] [--deny-net] [--allow-tcp-connect <ports>]\n"
-            "                  [--allow-tcp-bind <ports>] [--strict-net] [--agent] -- <cmd...>\n"
-            "  hshield agent   [--allow-write <dir>] [--allow-tcp-connect <ports>] -- <cmd...>\n");
+            "  hshield sandbox [options] -- <cmd...>\n"
+            "  hshield agent   [options] -- <cmd...>\n"
+            "Options:\n"
+            "  --allow-read PATH          read-only access to PATH (repeatable)\n"
+            "  --allow-write DIR          read-write access to DIR (repeatable)\n"
+            "  --net                      allow TCP/UDP sockets (default: denied)\n"
+            "  --deny-net                 explicitly deny TCP/UDP sockets (default)\n"
+            "  --allow-tcp-connect PORTS  allow outbound TCP to comma-separated ports (Landlock ABI v4+)\n"
+            "  --allow-tcp-bind PORTS     allow TCP bind on comma-separated ports (Landlock ABI v4+)\n"
+            "  --strict-net               fail closed if kernel Landlock ABI < 4 lacks TCP port filtering\n"
+            "  --agent                    coding-agent preset (RW cwd + outbound TCP 443)\n"
+            "  --allow-unix               allow AF_UNIX sockets (re-opens D-Bus/docker.sock surface)\n"
+            "  --allow-shm                read-write /dev/shm (needed for POSIX semaphores)\n"
+            "  --no-cwd                   do not grant default read-only access to cwd\n"
+            "  --keep-fds                 keep inherited file descriptors >= 3 open\n"
+            "  --keep-env                 keep secret-looking environment variables\n"
+            "Default view: OS dirs RO, $HOME toolchains RO, project cwd RO (never $HOME,\n"
+            "ancestors, or direct children of $HOME), private TMPDIR RW, no shared /tmp or\n"
+            "/dev/shm, no AF_UNIX/AF_INET/AF_INET6/io_uring/keyctl, scrubbed env & FDs.\n");
 }
 
 static int cmd_sandbox_impl(int argc, char **argv, bool default_agent) {
-    const char *allow_write_dirs[HSHIELD_MAX_ALLOW_WRITE];
-    int n_allow_write = 0;
+    char home_buf[PATH_MAX];
+    resolve_home_dir(home_buf, sizeof(home_buf));
+    char home_real[PATH_MAX];
+    const char *home = realpath(home_buf, home_real) ? home_real : home_buf;
+
+    char *ro_paths[HSHIELD_MAX_ALLOW_PATHS];
+    char *rw_paths[HSHIELD_MAX_ALLOW_PATHS];
+    int n_ro = 0, n_rw = 0;
+    bool allow_net = false;
     bool deny_net = false;
     bool strict_net = false;
+    bool allow_unix = false;
+    bool allow_shm = false;
+    bool use_cwd = true;
+    bool keep_fds = false;
+    bool keep_env = false;
     bool agent_preset = default_agent;
     uint16_t connect_ports[HSHIELD_MAX_PORTS];
     int n_connect_ports = 0;
     uint16_t bind_ports[HSHIELD_MAX_PORTS];
     int n_bind_ports = 0;
     int cmd_idx = -1;
+    int rc = 0;
 
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--allow-write") == 0 && i + 1 < argc) {
-            if (n_allow_write < HSHIELD_MAX_ALLOW_WRITE) {
-                allow_write_dirs[n_allow_write++] = argv[++i];
+        const char *a = argv[i];
+        bool is_w = (strcmp(a, "--allow-write") == 0) || (strncmp(a, "--allow-write=", 14) == 0);
+        bool is_r = (strcmp(a, "--allow-read") == 0) || (strncmp(a, "--allow-read=", 13) == 0);
+        if (is_w || is_r) {
+            const char *opt_name = is_w ? "--allow-write" : "--allow-read";
+            const char *arg = NULL;
+            if (is_w && strncmp(a, "--allow-write=", 14) == 0) {
+                arg = a + 14;
+            } else if (is_r && strncmp(a, "--allow-read=", 13) == 0) {
+                arg = a + 13;
             } else {
-                i++;
+                if (i + 1 >= argc) { print_sandbox_usage(); rc = 2; goto cleanup; }
+                arg = argv[++i];
             }
-        } else if (strncmp(argv[i], "--allow-write=", 14) == 0 && argv[i][14] != '\0') {
-            if (n_allow_write < HSHIELD_MAX_ALLOW_WRITE) {
-                allow_write_dirs[n_allow_write++] = argv[i] + 14;
+            if (!arg || !arg[0]) { print_sandbox_usage(); rc = 2; goto cleanup; }
+            char real_p[PATH_MAX];
+            if (!realpath(arg, real_p)) {
+                fprintf(stderr, "hshield sandbox: %s '%s': %s\n", opt_name, arg, strerror(errno));
+                rc = 2;
+                goto cleanup;
             }
-        } else if (strcmp(argv[i], "--deny-net") == 0) {
+            if (sbx_is_sensitive_path(real_p) || sbx_is_home_or_ancestor(real_p, home)) {
+                fprintf(stderr, "hshield sandbox: refusing %s on sensitive path: %s\n", opt_name, real_p);
+                rc = 2;
+                goto cleanup;
+            }
+            if ((is_w ? n_rw : n_ro) >= HSHIELD_MAX_ALLOW_PATHS) {
+                fprintf(stderr, "hshield sandbox: too many %s paths (max %d)\n", opt_name, HSHIELD_MAX_ALLOW_PATHS);
+                rc = 2;
+                goto cleanup;
+            }
+            char *dup = strdup(real_p);
+            if (!dup) { perror("strdup"); rc = 1; goto cleanup; }
+            if (is_w) rw_paths[n_rw++] = dup; else ro_paths[n_ro++] = dup;
+        } else if (strcmp(a, "--net") == 0) {
+            allow_net = true;
+        } else if (strcmp(a, "--deny-net") == 0) {
             deny_net = true;
-        } else if (strcmp(argv[i], "--strict-net") == 0) {
+        } else if (strcmp(a, "--strict-net") == 0) {
             strict_net = true;
-        } else if (strcmp(argv[i], "--agent") == 0) {
+        } else if (strcmp(a, "--agent") == 0) {
             agent_preset = true;
-        } else if (strcmp(argv[i], "--allow-tcp-connect") == 0 && i + 1 < argc) {
+        } else if (strcmp(a, "--allow-unix") == 0) {
+            allow_unix = true;
+        } else if (strcmp(a, "--allow-shm") == 0) {
+            allow_shm = true;
+        } else if (strcmp(a, "--no-cwd") == 0) {
+            use_cwd = false;
+        } else if (strcmp(a, "--keep-fds") == 0) {
+            keep_fds = true;
+        } else if (strcmp(a, "--keep-env") == 0) {
+            keep_env = true;
+        } else if (strcmp(a, "--allow-tcp-connect") == 0 && i + 1 < argc) {
             if (!parse_port_list(argv[++i], connect_ports, &n_connect_ports, HSHIELD_MAX_PORTS, false)) {
                 fprintf(stderr, "hshield sandbox: invalid --allow-tcp-connect port list\n");
-                return 2;
+                rc = 2;
+                goto cleanup;
             }
-        } else if (strcmp(argv[i], "--allow-tcp-bind") == 0 && i + 1 < argc) {
+        } else if (strcmp(a, "--allow-tcp-bind") == 0 && i + 1 < argc) {
             if (!parse_port_list(argv[++i], bind_ports, &n_bind_ports, HSHIELD_MAX_PORTS, true)) {
                 fprintf(stderr, "hshield sandbox: invalid --allow-tcp-bind port list\n");
-                return 2;
+                rc = 2;
+                goto cleanup;
             }
-        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+        } else if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
             print_sandbox_usage();
-            return 0;
-        } else if (strcmp(argv[i], "--") == 0) {
+            rc = 0;
+            goto cleanup;
+        } else if (strcmp(a, "--") == 0) {
             cmd_idx = i + 1;
             break;
-        } else if (argv[i][0] == '-') {
-            fprintf(stderr, "hshield sandbox: unknown or incomplete option: %s\n", argv[i]);
+        } else if (a[0] == '-') {
+            fprintf(stderr, "hshield sandbox: unknown or incomplete option: %s\n", a);
             print_sandbox_usage();
-            return 2;
+            rc = 2;
+            goto cleanup;
         } else {
             cmd_idx = i;
             break;
@@ -3023,47 +3261,40 @@ static int cmd_sandbox_impl(int argc, char **argv, bool default_agent) {
     }
     if (cmd_idx < 0 || cmd_idx >= argc) {
         print_sandbox_usage();
-        return 2;
+        rc = 2;
+        goto cleanup;
+    }
+
+    char cwd_raw[PATH_MAX], cwd_real[PATH_MAX];
+    bool cwd_safe = false;
+    if (getcwd(cwd_raw, sizeof(cwd_raw)) && realpath(cwd_raw, cwd_real)) {
+        cwd_safe = !sbx_is_home_or_ancestor(cwd_real, home) &&
+                   !sbx_is_home_child(cwd_real, home) &&
+                   !sbx_is_sensitive_path(cwd_real);
     }
 
     if (agent_preset) {
-        if (n_allow_write == 0) allow_write_dirs[n_allow_write++] = ".";
+        if (n_rw == 0 && use_cwd && cwd_safe && n_rw < HSHIELD_MAX_ALLOW_PATHS) {
+            char *dup = strdup(cwd_real);
+            if (!dup) { perror("strdup"); rc = 1; goto cleanup; }
+            rw_paths[n_rw++] = dup;
+        }
         deny_net = true;
         add_unique_port(connect_ports, &n_connect_ports, HSHIELD_MAX_PORTS, 443);
-    }
-
-    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
-        perror("prctl(PR_SET_NO_NEW_PRIVS)");
-        return 1;
     }
 
     int abi = ll_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1) {
         fprintf(stderr, "hshield sandbox: Landlock LSM unavailable on this kernel\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
-    uint64_t fs_ro = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-    uint64_t fs_rw = fs_ro | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_REMOVE_DIR |
-                     LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_DIR |
-                     LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |
-                     LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_SYM;
-    if (abi >= 2) fs_rw |= LANDLOCK_ACCESS_FS_REFER;
-    if (abi >= 3) fs_rw |= LANDLOCK_ACCESS_FS_TRUNCATE;
-    if (abi >= 5) {
-        fs_ro |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-        fs_rw |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-    }
-
+    bool has_port_rules = (n_connect_ports > 0 || n_bind_ports > 0);
+    bool seccomp_allow_inet = (allow_net && !deny_net) || has_port_rules;
     uint64_t net_handled = 0;
-    if (deny_net) {
+    if (!allow_net || deny_net || has_port_rules) {
         net_handled |= LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP;
-    }
-    if (n_connect_ports > 0) {
-        net_handled |= LANDLOCK_ACCESS_NET_CONNECT_TCP;
-    }
-    if (n_bind_ports > 0) {
-        net_handled |= LANDLOCK_ACCESS_NET_BIND_TCP;
     }
 
     if (net_handled != 0 && abi < 4) {
@@ -3071,140 +3302,202 @@ static int cmd_sandbox_impl(int argc, char **argv, bool default_agent) {
             fprintf(stderr,
                     "hshield sandbox: Landlock ABI v%d < 4; TCP confinement requires Linux >= 6.7 (--strict-net)\n",
                     abi);
-            return 1;
+            rc = 1;
+            goto cleanup;
         }
-        fprintf(stderr,
-                "hshield sandbox: warning: kernel Landlock ABI v%d < 4; TCP confinement unavailable, enforcing filesystem containment\n",
-                abi);
+        if (deny_net || has_port_rules) {
+            fprintf(stderr,
+                    "hshield sandbox: warning: kernel Landlock ABI v%d < 4; TCP confinement unavailable, enforcing filesystem containment\n",
+                    abi);
+        }
         net_handled = 0;
     }
 
-    int rfd = -1;
-    if (abi >= 6) {
-        struct ll_ruleset_abi_v6 attr6;
-        memset(&attr6, 0, sizeof(attr6));
-        attr6.handled_access_fs = fs_rw;
-        attr6.handled_access_net = net_handled;
-        attr6.scoped = LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
-        rfd = ll_create_ruleset(&attr6, sizeof(attr6), 0);
-    } else if (abi >= 4 && net_handled != 0) {
-        struct ll_ruleset_abi_v4 attr4;
-        memset(&attr4, 0, sizeof(attr4));
-        attr4.handled_access_fs = fs_rw;
-        attr4.handled_access_net = net_handled;
-        rfd = ll_create_ruleset(&attr4, sizeof(attr4), 0);
-    }
-    if (rfd < 0) {
-        if (net_handled != 0 && strict_net) {
-            perror("landlock_create_ruleset(ABI net)");
-            return 1;
-        }
-        struct ll_ruleset_abi_v1 attr1;
-        memset(&attr1, 0, sizeof(attr1));
-        attr1.handled_access_fs = fs_rw;
-        rfd = ll_create_ruleset(&attr1, sizeof(attr1), 0);
-        net_handled = 0;
-    }
-    if (rfd < 0) {
-        perror("landlock_create_ruleset");
-        return 1;
+    bool grant_cwd = use_cwd && cwd_safe;
+
+    char priv_tmp[] = "/tmp/hshield-XXXXXX";
+    if (!mkdtemp(priv_tmp)) {
+        perror("hshield sandbox: mkdtemp");
+        rc = 1;
+        goto cleanup;
     }
 
-    if ((net_handled & LANDLOCK_ACCESS_NET_CONNECT_TCP) != 0) {
-        for (int i = 0; i < n_connect_ports; i++) {
-            if (landlock_allow_tcp_port(rfd, connect_ports[i], LANDLOCK_ACCESS_NET_CONNECT_TCP) != 0) {
-                perror("landlock_add_rule(NET_CONNECT_TCP)");
-                close(rfd);
-                return 1;
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("hshield sandbox: fork");
+        sbx_rmtree(priv_tmp);
+        rc = 1;
+        goto cleanup;
+    }
+    if (pid == 0) {
+        /* ---- child: confine with Landlock + seccomp + FD/env scrub, then exec ---- */
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        if (getppid() != parent) _exit(1);
+
+        if (!keep_env) sbx_scrub_env();
+        setenv("TMPDIR", priv_tmp, 1);
+        setenv("TMP", priv_tmp, 1);
+        setenv("TEMP", priv_tmp, 1);
+
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+            perror("hshield sandbox: prctl(PR_SET_NO_NEW_PRIVS)");
+            _exit(1);
+        }
+
+        uint64_t fs_ro = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+        uint64_t fs_rw = fs_ro | LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_REMOVE_DIR |
+                         LANDLOCK_ACCESS_FS_REMOVE_FILE | LANDLOCK_ACCESS_FS_MAKE_DIR |
+                         LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |
+                         LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_SYM |
+                         LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_BLOCK;
+        uint64_t fs_dev = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+        if (abi >= 2) fs_rw |= LANDLOCK_ACCESS_FS_REFER;
+        if (abi >= 3) {
+            fs_rw  |= LANDLOCK_ACCESS_FS_TRUNCATE;
+            fs_dev |= LANDLOCK_ACCESS_FS_TRUNCATE;
+        }
+        if (abi >= 5) {
+            fs_ro  |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+            fs_rw  |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+            fs_dev |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+        }
+
+        int rfd = -1;
+        if (abi >= 6) {
+            struct ll_ruleset_abi_v6 attr6;
+            memset(&attr6, 0, sizeof(attr6));
+            attr6.handled_access_fs = fs_rw;
+            attr6.handled_access_net = net_handled;
+            attr6.scoped = LANDLOCK_SCOPE_SIGNAL | LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET;
+            rfd = ll_create_ruleset(&attr6, sizeof(attr6), 0);
+        } else if (abi >= 4 && net_handled != 0) {
+            struct ll_ruleset_abi_v4 attr4;
+            memset(&attr4, 0, sizeof(attr4));
+            attr4.handled_access_fs = fs_rw;
+            attr4.handled_access_net = net_handled;
+            rfd = ll_create_ruleset(&attr4, sizeof(attr4), 0);
+        }
+        if (rfd < 0) {
+            if (net_handled != 0 && strict_net) {
+                perror("landlock_create_ruleset(ABI net)");
+                _exit(1);
             }
+            struct ll_ruleset_abi_v1 attr1;
+            memset(&attr1, 0, sizeof(attr1));
+            attr1.handled_access_fs = fs_rw;
+            rfd = ll_create_ruleset(&attr1, sizeof(attr1), 0);
+            net_handled = 0;
         }
-    }
-    if ((net_handled & LANDLOCK_ACCESS_NET_BIND_TCP) != 0) {
-        for (int i = 0; i < n_bind_ports; i++) {
-            if (landlock_allow_tcp_port(rfd, bind_ports[i], LANDLOCK_ACCESS_NET_BIND_TCP) != 0) {
-                perror("landlock_add_rule(NET_BIND_TCP)");
-                close(rfd);
-                return 1;
-            }
+        if (rfd < 0) {
+            perror("hshield sandbox: landlock_create_ruleset");
+            _exit(1);
         }
-    }
 
-    /* 1. Read-Only OS & Persistence Paths (0 write access to /etc, /usr, /var/spool/cron!) */
-    const char *ro_sys[] = {"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys", "/run", NULL};
-    for (int i = 0; ro_sys[i]; i++) {
-        /* Note: /opt/google/chrome binaries are safe RO, user profile is in ~/.config/google-chrome (blocked!) */
-        landlock_allow_path(rfd, ro_sys[i], fs_ro);
-    }
-
-    /* 2. Safe Scratch & Safe Character Devices Only (never blanket RW /dev or /dev/shm!) */
-    landlock_allow_path(rfd, "/tmp", fs_rw);
-    uint64_t dev_rw = (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE) & fs_rw;
-    if (abi >= 3) dev_rw |= LANDLOCK_ACCESS_FS_TRUNCATE;
-    if (abi >= 5) dev_rw |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-    static const char *const safe_devs[] = {
-        "/dev/null", "/dev/zero", "/dev/full", "/dev/urandom", "/dev/random", "/dev/tty", NULL
-    };
-    for (int i = 0; safe_devs[i]; i++) {
-        landlock_allow_path(rfd, safe_devs[i], dev_rw);
-    }
-    landlock_allow_path(rfd, "/dev/fd", fs_ro);
-
-    /* 3. Selective $HOME Enumeration: completely omit secrets & make shell RC files Read-Only! */
-    char home_buf[PATH_MAX];
-    resolve_home_dir(home_buf, sizeof(home_buf));
-    char canon_home[PATH_MAX];
-    const char *home = realpath(home_buf, canon_home) ? canon_home : home_buf;
-    DIR *hd = opendir(home);
-    if (hd) {
-        struct dirent *de;
-        while ((de = readdir(hd)) != NULL) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-            if (is_sensitive_home_entry(de->d_name)) continue;
-            char sub[1024];
-            snprintf(sub, sizeof(sub), "%.500s/%.500s", home, de->d_name);
-            if (strcmp(de->d_name, ".config") == 0) {
-                DIR *cd = opendir(sub);
-                if (cd) {
-                    struct dirent *cde;
-                    while ((cde = readdir(cd)) != NULL) {
-                        if (strcmp(cde->d_name, ".") == 0 || strcmp(cde->d_name, "..") == 0) continue;
-                        if (is_sensitive_config_entry(cde->d_name)) continue;
-                        char csub[1024];
-                        snprintf(csub, sizeof(csub), "%.500s/%.500s", sub, cde->d_name);
-                        landlock_allow_path(rfd, csub, fs_ro);
-                    }
-                    closedir(cd);
+        if ((net_handled & LANDLOCK_ACCESS_NET_CONNECT_TCP) != 0) {
+            for (int i = 0; i < n_connect_ports; i++) {
+                if (landlock_allow_tcp_port(rfd, connect_ports[i], LANDLOCK_ACCESS_NET_CONNECT_TCP) != 0) {
+                    perror("landlock_add_rule(NET_CONNECT_TCP)");
+                    close(rfd);
+                    _exit(1);
                 }
-            } else {
-                /* Read-only by default inside $HOME (protects .bashrc, .profile, projects unless --allow-write) */
-                landlock_allow_path(rfd, sub, fs_ro);
             }
         }
-        closedir(hd);
-    }
-
-    for (int i = 0; i < n_allow_write; i++) {
-        const char *raw_w = allow_write_dirs[i];
-        if (!raw_w || !raw_w[0]) continue;
-        char real_w[PATH_MAX];
-        const char *wp = realpath(raw_w, real_w) ? real_w : raw_w;
-        if (is_sensitive_allow_write_path(wp, home)) {
-            fprintf(stderr, "hshield sandbox: refusing --allow-write on sensitive path: %s\n", wp);
-            continue;
+        if ((net_handled & LANDLOCK_ACCESS_NET_BIND_TCP) != 0) {
+            for (int i = 0; i < n_bind_ports; i++) {
+                if (landlock_allow_tcp_port(rfd, bind_ports[i], LANDLOCK_ACCESS_NET_BIND_TCP) != 0) {
+                    perror("landlock_add_rule(NET_BIND_TCP)");
+                    close(rfd);
+                    _exit(1);
+                }
+            }
         }
-        landlock_allow_path(rfd, wp, fs_rw);
-    }
 
-    if (ll_restrict_self(rfd, 0) != 0) {
-        perror("landlock_restrict_self");
+        /* 1. Minimal Read-Only OS Directories (never blanket /run!). */
+        static const char *const ro_sys[] = {
+            "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/proc", "/sys",
+            "/run/systemd/resolve", NULL
+        };
+        for (int i = 0; ro_sys[i]; i++) landlock_allow_path(rfd, ro_sys[i], fs_ro);
+
+        /* 2. Minimal Character Devices (no /dev/shm unless --allow-shm). */
+        static const char *const dev_nodes[] = {
+            "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
+            "/dev/tty", "/dev/ptmx", "/dev/pts", NULL
+        };
+        for (int i = 0; dev_nodes[i]; i++) landlock_allow_path(rfd, dev_nodes[i], fs_dev);
+        landlock_allow_path(rfd, "/dev/fd", fs_ro);
+
+        /* 3. Strict $HOME Allowlist: read-only developer toolchains only. */
+        static const char *const home_toolchains[] = {
+            ".local/share/uv/python", ".cargo/bin", ".rustup/toolchains", ".nvm/versions",
+            ".bun/bin", ".deno/bin", ".pyenv/versions", ".local/share/fnm",
+            ".volta/tools/image", NULL
+        };
+        for (int i = 0; home_toolchains[i]; i++) {
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%.2000s/%s", home, home_toolchains[i]);
+            landlock_allow_path(rfd, p, fs_ro);
+        }
+
+        if (grant_cwd) landlock_allow_path(rfd, cwd_real, fs_ro);
+        for (int i = 0; i < n_ro; i++) landlock_allow_path(rfd, ro_paths[i], fs_ro);
+        for (int i = 0; i < n_rw; i++) landlock_allow_path(rfd, rw_paths[i], fs_rw);
+        landlock_allow_path(rfd, priv_tmp, fs_rw);
+        if (allow_shm) landlock_allow_path(rfd, "/dev/shm", fs_rw);
+
+        if (ll_restrict_self(rfd, 0) != 0) {
+            perror("hshield sandbox: landlock_restrict_self");
+            close(rfd);
+            _exit(1);
+        }
         close(rfd);
-        return 1;
-    }
-    close(rfd);
 
-    execvp(argv[cmd_idx], &argv[cmd_idx]);
-    perror("execvp");
-    return 127;
+        if (sbx_install_seccomp(seccomp_allow_inet, allow_unix) != 0) {
+            perror("hshield sandbox: seccomp");
+            _exit(1);
+        }
+
+        if (!keep_fds) {
+#ifdef SYS_close_range
+            if (syscall(SYS_close_range, 3U, ~0U, 0U) != 0)
+#endif
+            {
+                for (int fd = 3; fd < 4096; fd++) (void)close(fd);
+            }
+        }
+
+        execvp(argv[cmd_idx], &argv[cmd_idx]);
+        fprintf(stderr, "hshield sandbox: execvp('%s'): %s\n", argv[cmd_idx], strerror(errno));
+        _exit(127);
+    }
+
+    /* ---- parent: wait, forward termination signals, clean private TMPDIR ---- */
+    sbx_child_pid = pid;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sbx_forward_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGHUP, &sa, NULL);
+    /* Terminal-generated SIGINT/SIGQUIT already reach the child via its process group. */
+    (void)signal(SIGINT, SIG_IGN);
+    (void)signal(SIGQUIT, SIG_IGN);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) { status = 0; break; }
+    }
+    sbx_rmtree(priv_tmp);
+    if (WIFEXITED(status)) rc = WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) rc = 128 + WTERMSIG(status);
+    else rc = 1;
+
+cleanup:
+    for (int i = 0; i < n_ro; i++) free(ro_paths[i]);
+    for (int i = 0; i < n_rw; i++) free(rw_paths[i]);
+    return rc;
 }
 
 static int cmd_sandbox(int argc, char **argv) {
@@ -4226,10 +4519,10 @@ int main(int argc, char **argv) {
     printf("hshield v%s — Zero-Overhead Kernel & Cognitive General Immunity Layer\n"
            "Usage:\n"
            "  hshield status [--json]                      Show live immunity status & counters\n"
-           "  hshield sandbox [--allow-write DIR] [--deny-net] [--allow-tcp-connect PORTS]\n"
-           "                  [--allow-tcp-bind PORTS] [--strict-net] [--agent] -- CMD\n"
-           "                                               Run CMD inside 0%%-CPU Landlock LSM armor\n"
-           "  hshield agent   [--allow-write DIR] [--allow-tcp-connect PORTS] -- CMD\n"
+           "  hshield sandbox [--allow-read P] [--allow-write DIR] [--net] [--allow-tcp-connect PORTS]\n"
+           "                  [--allow-tcp-bind PORTS] [--allow-unix] [--allow-shm] [--no-cwd] -- CMD\n"
+           "                                               Run CMD inside Landlock+seccomp armor (HOME allowlist)\n"
+           "  hshield agent   [--allow-write DIR] [--allow-tcp-connect PORTS] [--keep-env] -- CMD\n"
            "                                               Coding-agent preset (RW cwd + HTTPS 443)\n"
            "  hshield audit [DIR] [--json] [--quarantine]  Recursively audit repo for AI & supply-chain traps\n"
            "  hshield quarantine [list|inspect ID|add F R] Manage AES-256-GCM quarantine vault\n"

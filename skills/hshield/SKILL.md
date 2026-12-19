@@ -5,26 +5,30 @@ description: Zero-overhead Linux Landlock LSM filesystem and TCP network sandbox
 
 # `hshield` — Zero-Overhead Kernel Containment & Supply-Chain Auditor
 
-Protect local secrets (`~/.ssh`, `~/.aws`, browser profiles, dotfiles) and catch repository traps before running untrusted code or AI coding tools on Linux (`Landlock ABI v1–v6`).
+Protect local secrets (`~/.ssh`, `~/.aws`, browser profiles, dotfiles) and catch repository traps before running untrusted code or AI coding tools on Linux (`Landlock ABI v1–v6` + `seccomp-bpf`).
 
 ## Core Commands
 
-1. **Coding-agent sandbox preset (`RW` current directory + read-only OS + only HTTPS `TCP 443`, hides `$HOME` secrets)**:
+1. **Default offline sandbox (strict `$HOME` allowlist, private `TMPDIR`, no `AF_UNIX`, no TCP/UDP, scrubbed env/FDs)**:
    ```bash
-   hshield agent -- claude
+   hshield sandbox --allow-read ./data --allow-write ./out -- python3 setup.py
+   ```
+2. **Coding-agent sandbox preset (`RW` current directory + strict `$HOME` allowlist + outbound HTTPS `TCP 443`)**:
+   ```bash
+   hshield agent --keep-env -- claude
    hshield sandbox --agent --allow-write ./workspace -- pytest -q
    ```
-2. **Offline / custom TCP port Landlock confinement (`ABI v4+`)**:
+3. **Custom TCP port allowlists (`Landlock ABI v4+`) or unrestricted network (`--net`)**:
    ```bash
-   hshield sandbox --deny-net --allow-write /tmp/out -- python3 setup.py
-   hshield sandbox --deny-net --allow-tcp-connect 443,8443 -- npm test
-   hshield sandbox --deny-net --allow-tcp-bind 8080 -- python3 -m http.server 8080
+   hshield sandbox --allow-tcp-connect 443,8443 -- npm test
+   hshield sandbox --allow-tcp-bind 8080 -- python3 -m http.server 8080
+   hshield sandbox --net -- curl -fsSI https://example.com
    ```
-3. **Pre-open repository supply-chain & prompt-trap audit**:
+4. **Pre-open repository supply-chain & prompt-trap audit**:
    ```bash
    hshield audit /path/to/cloned-repo --json
    ```
-4. **Zero-import Pickle VM (Protocols 0–5) & PyTorch ZIP RCE scanner**:
+5. **Zero-import Pickle VM (Protocols 0–5) & PyTorch ZIP RCE scanner**:
    ```bash
    hshield-supply-scan --json model.pt dataset.pkl archive.zip
    ```

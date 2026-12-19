@@ -26,6 +26,10 @@ class TestHShieldContainmentAndStaticGates(unittest.TestCase):
             benign_doc = Path(fake_home) / "notes.txt"
             benign_doc.write_text("public-note\n", encoding="utf-8")
 
+            mozilla_dir = Path(fake_home) / ".mozilla"
+            mozilla_dir.mkdir(mode=0o700)
+            (mozilla_dir / "cookies.sqlite").write_text("COOKIE_SECRET\n", encoding="utf-8")
+
             env = dict(os.environ)
             env["HOME"] = fake_home
 
@@ -42,12 +46,33 @@ class TestHShieldContainmentAndStaticGates(unittest.TestCase):
             self.assertNotEqual(probe.returncode, 0)
             self.assertNotIn("TEST_SSH_MATERIAL", probe.stdout)
 
-            # Ordinary non-sensitive read + explicit --allow-write output must succeed
+            # Policy v2 strict $HOME allowlist: unallowed files under $HOME (including ~/.mozilla & arbitrary files) are hidden by default
+            unallowed_probe = subprocess.run(
+                [str(HSHIELD_BIN), "sandbox", "--allow-write", work_dir, "--", "cat", str(benign_doc)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(unallowed_probe.returncode, 0)
+            self.assertNotIn("public-note", unallowed_probe.stdout)
+
+            mozilla_probe = subprocess.run(
+                [str(HSHIELD_BIN), "sandbox", "--allow-write", work_dir, "--", "cat", str(mozilla_dir / "cookies.sqlite")],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(mozilla_probe.returncode, 0)
+            self.assertNotIn("COOKIE_SECRET", mozilla_probe.stdout)
+
+            # Explicit --allow-read + --allow-write must succeed
             out_file = Path(work_dir) / "allowed.txt"
             ok_run = subprocess.run(
                 [
                     str(HSHIELD_BIN),
                     "sandbox",
+                    "--allow-read",
+                    str(benign_doc),
                     "--allow-write",
                     work_dir,
                     "--",
@@ -326,7 +351,7 @@ class TestHShieldContainmentAndStaticGates(unittest.TestCase):
 
             # 1. --version and --help work cleanly, and error message has real newline (not literal \n)
             rv = subprocess.run([str(SCAN_BIN), "--version"], capture_output=True, text=True, check=True)
-            self.assertIn("0.2.1", rv.stdout)
+            self.assertIn("0.3.0", rv.stdout)
             rh = subprocess.run([str(SCAN_BIN), "--help"], capture_output=True, text=True, check=True)
             self.assertIn("Usage:", rh.stdout)
             rmiss = subprocess.run([str(SCAN_BIN), str(root / "no_such_file.pkl")], capture_output=True, text=True)
@@ -357,6 +382,181 @@ class TestHShieldContainmentAndStaticGates(unittest.TestCase):
             r_big = subprocess.run([str(SCAN_BIN), "--json", str(z_big)], capture_output=True, text=True)
             self.assertEqual(r_big.returncode, 1)
             self.assertTrue(json.loads(r_big.stdout)["malicious"])
+
+    def test_08_sandbox_v2_seccomp_unix_udp_and_syscalls(self) -> None:
+        # 1. Default sandbox denies AF_UNIX socket() (closing D-Bus / docker.sock escapes)
+        #    and denies AF_INET UDP/TCP socket(), while keeping socketpair(AF_UNIX) allowed.
+        probe_script = (
+            "import errno, socket, sys\n"
+            "def check_denied(fn):\n"
+            "    try:\n"
+            "        s = fn(); s.close(); return 'ALLOWED'\n"
+            "    except OSError as e:\n"
+            "        return f'DENIED:{e.errno}'\n"
+            "a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "a.close(); b.close()\n"
+            "print('UNIX', check_denied(lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)))\n"
+            "print('UDP4', check_denied(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM)))\n"
+            "print('TCP4', check_denied(lambda: socket.socket(socket.AF_INET, socket.SOCK_STREAM)))\n"
+            "print('TCP6', check_denied(lambda: socket.socket(socket.AF_INET6, socket.SOCK_STREAM)))\n"
+        )
+        r_def = subprocess.run(
+            [str(HSHIELD_BIN), "sandbox", "--", "python3", "-c", probe_script],
+            capture_output=True,
+            text=True,
+        )
+        if "Landlock LSM unavailable" in r_def.stderr:
+            self.skipTest("Landlock LSM not enabled on host kernel")
+        self.assertEqual(r_def.returncode, 0, msg=r_def.stderr)
+        self.assertIn("UNIX DENIED:", r_def.stdout)
+        self.assertIn("UDP4 DENIED:", r_def.stdout)
+        self.assertIn("TCP4 DENIED:", r_def.stdout)
+        self.assertIn("TCP6 DENIED:", r_def.stdout)
+
+        # 2. --allow-unix re-enables AF_UNIX; --net re-enables AF_INET/AF_INET6
+        r_opt = subprocess.run(
+            [str(HSHIELD_BIN), "sandbox", "--allow-unix", "--net", "--", "python3", "-c", probe_script],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_opt.returncode, 0, msg=r_opt.stderr)
+        self.assertIn("UNIX ALLOWED", r_opt.stdout)
+        self.assertIn("UDP4 ALLOWED", r_opt.stdout)
+        self.assertIn("TCP4 ALLOWED", r_opt.stdout)
+
+    def test_09_sandbox_v2_private_tmpdir_fd_close_env_scrub_and_cwd(self) -> None:
+        base_tmp = "/var/tmp" if os.path.isdir("/var/tmp") else None
+        with tempfile.TemporaryDirectory(dir=base_tmp) as fake_home, \
+             tempfile.TemporaryDirectory(dir=base_tmp) as proj_dir:
+            # Put a marker file in shared /tmp outside the child's private TMPDIR
+            with tempfile.NamedTemporaryFile(dir="/tmp", prefix="hshield_shared_probe_", delete=False) as tf:
+                shared_tmp_file = tf.name
+                tf.write(b"SHARED_TMP_SECRET\n")
+            try:
+                (Path(proj_dir) / "hello.txt").write_text("cwd-ok\n", encoding="utf-8")
+
+                env = dict(os.environ)
+                env["HOME"] = fake_home
+                env["AWS_SECRET_ACCESS_KEY"] = "super-secret-value"
+                env["OPENAI_API_KEY"] = "sk-test-123"
+                env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/1000/bus"
+                env["HSHIELD_BENIGN_VAR"] = "visible"
+
+                # 1. Private TMPDIR is writable & cleaned up on exit; shared /tmp file is unreadable; secrets are scrubbed
+                check_py = (
+                    "import json, os\n"
+                    "from pathlib import Path\n"
+                    "td = os.environ.get('TMPDIR', '')\n"
+                    "Path(td, 'scratch.txt').write_text('ok')\n"
+                    "shared_ok = False\n"
+                    "try:\n"
+                    f"    Path({shared_tmp_file!r}).read_text()\n"
+                    "    shared_ok = True\n"
+                    "except OSError:\n"
+                    "    pass\n"
+                    "print(json.dumps({\n"
+                    "  'tmpdir': td,\n"
+                    "  'shared_ok': shared_ok,\n"
+                    "  'aws': os.environ.get('AWS_SECRET_ACCESS_KEY'),\n"
+                    "  'openai': os.environ.get('OPENAI_API_KEY'),\n"
+                    "  'dbus': os.environ.get('DBUS_SESSION_BUS_ADDRESS'),\n"
+                    "  'benign': os.environ.get('HSHIELD_BENIGN_VAR'),\n"
+                    "}))\n"
+                )
+                r1 = subprocess.run(
+                    [str(HSHIELD_BIN), "sandbox", "--", "python3", "-c", check_py],
+                    env=env,
+                    cwd=proj_dir,
+                    capture_output=True,
+                    text=True,
+                )
+                if "Landlock LSM unavailable" in r1.stderr:
+                    self.skipTest("Landlock LSM not enabled on host kernel")
+                self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+                info = json.loads(r1.stdout)
+                self.assertTrue(info["tmpdir"].startswith("/tmp/hshield-"))
+                self.assertFalse(os.path.exists(info["tmpdir"]), msg="Private TMPDIR was not cleaned up!")
+                self.assertFalse(info["shared_ok"], msg="Shared /tmp file was unexpectedly readable!")
+                self.assertIsNone(info["aws"])
+                self.assertIsNone(info["openai"])
+                self.assertIsNone(info["dbus"])
+                self.assertEqual(info["benign"], "visible")
+
+                # 2. --keep-env preserves env vars
+                r_env = subprocess.run(
+                    [str(HSHIELD_BIN), "sandbox", "--keep-env", "--", "python3", "-c", "import os; print(os.environ.get('OPENAI_API_KEY'))"],
+                    env=env,
+                    cwd=proj_dir,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_env.returncode, 0, msg=r_env.stderr)
+                self.assertEqual(r_env.stdout.strip(), "sk-test-123")
+
+                # 3. Inherited extra FDs >= 3 are closed by default, preserved by --keep-fds
+                r_fd, w_fd = os.pipe()
+                try:
+                    os.write(w_fd, b"FD_LEAK")
+                    os.close(w_fd)
+                    w_fd = -1
+                    fd_py = f"import os, sys\ntry:\n os.fstat({r_fd})\n print('OPEN')\nexcept OSError:\n print('CLOSED')\n"
+                    r_closed = subprocess.run(
+                        [str(HSHIELD_BIN), "sandbox", "--", "python3", "-c", fd_py],
+                        pass_fds=(r_fd,),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(r_closed.returncode, 0, msg=r_closed.stderr)
+                    self.assertEqual(r_closed.stdout.strip(), "CLOSED")
+
+                    r_kept = subprocess.run(
+                        [str(HSHIELD_BIN), "sandbox", "--keep-fds", "--", "python3", "-c", fd_py],
+                        pass_fds=(r_fd,),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(r_kept.returncode, 0, msg=r_kept.stderr)
+                    self.assertEqual(r_kept.stdout.strip(), "OPEN")
+                finally:
+                    if r_fd >= 0:
+                        os.close(r_fd)
+                    if w_fd >= 0:
+                        os.close(w_fd)
+
+                # 4. --no-cwd hides cwd even when cwd is a safe project directory
+                r_cwd_ok = subprocess.run(
+                    [str(HSHIELD_BIN), "sandbox", "--", "cat", "hello.txt"],
+                    env=env,
+                    cwd=proj_dir,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(r_cwd_ok.returncode, 0, msg=r_cwd_ok.stderr)
+                self.assertEqual(r_cwd_ok.stdout, "cwd-ok\n")
+
+                r_nocwd = subprocess.run(
+                    [str(HSHIELD_BIN), "sandbox", "--no-cwd", "--", "cat", "hello.txt"],
+                    env=env,
+                    cwd=proj_dir,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(r_nocwd.returncode, 0)
+
+                # 5. Protected paths ($HOME, /etc) refused with exit code 2
+                for bad_opt, bad_path in [("--allow-read", fake_home), ("--allow-write", fake_home), ("--allow-read", "/etc")]:
+                    r_bad = subprocess.run(
+                        [str(HSHIELD_BIN), "sandbox", bad_opt, bad_path, "--", "true"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(r_bad.returncode, 2, msg=f"Expected exit 2 for {bad_opt} {bad_path}")
+            finally:
+                if os.path.exists(shared_tmp_file):
+                    os.unlink(shared_tmp_file)
 
 
 if __name__ == "__main__":

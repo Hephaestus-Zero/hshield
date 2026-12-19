@@ -174,7 +174,7 @@ static void json_escape(const char *src, char *dst, size_t cap) {
     dst[j] = '\0';
 }
 
-#define HSHIELD_SUPPLY_SCAN_VERSION "0.2.1"
+#define HSHIELD_SUPPLY_SCAN_VERSION "0.3.0"
 #define ZIP_MAX_COMPRESSED_SCAN     (2U * 1024U * 1024U)
 #define ZIP_MAX_INFLATE_SCAN        (1024U * 1024U)
 
